@@ -14,7 +14,7 @@ It works like the Chess.com and Lichess analysis boards: start from the initial 
 
 ## Requirements
 
-- Rust 1.85 or later (edition 2024).
+- Rust 1.88 or later (Iced 0.14 needs it) (edition 2024).
 - [Stockfish](https://stockfishchess.org/download/). The app looks for `STOCKFISH_PATH`, then `stockfish` on `PATH`, then common install locations. The path can also be set in Settings.
 - For explanations: an Anthropic API key stored in 1Password, and the [1Password CLI](https://developer.1password.com/docs/cli/) (`op`).
 
