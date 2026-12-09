@@ -13,7 +13,7 @@ use chess_core::{
     engine::{SearchLimit, find_stockfish},
     eval::MoveClass,
     import::load_text,
-    prompt,
+    prompt::{self, Explanation},
     screenshot::{ScreenshotResult, with_other_side_to_move},
     secrets::{KeySource, OP_REF_VAR, load_api_key},
     shakmaty::{Move, Position, Role},
@@ -57,8 +57,12 @@ struct NodeState {
 struct Chat {
     base: Request,
     messages: Vec<ChatMessage>,
-    /// (question, answer); the first entry has no question.
-    turns: Vec<(Option<String>, String)>,
+    /// The first explanation: summary shown at once, details behind "More".
+    explanation: Explanation,
+    /// Whether the details are open.
+    expanded: bool,
+    /// Follow-up (question, answer) pairs.
+    turns: Vec<(String, String)>,
     model_label: &'static str,
     cost: f64,
 }
@@ -114,6 +118,7 @@ pub enum Message {
     ToggleSettings,
     // Right panel.
     Explain(NodeId),
+    ToggleDetails(NodeId),
     QuestionChanged(String),
     Ask,
     PlayUci(String),
@@ -382,6 +387,11 @@ impl TutorApp {
             Message::Flip => self.view.flipped = !self.view.flipped,
             Message::ToggleSettings => self.show_settings = !self.show_settings,
             Message::Explain(n) => return self.request_explanation(n),
+            Message::ToggleDetails(n) => {
+                if let Some(chat) = self.nodes.get_mut(&n).and_then(|s| s.chat.as_mut()) {
+                    chat.expanded = !chat.expanded;
+                }
+            }
             Message::QuestionChanged(q) => self.question = q,
             Message::Ask => {
                 if !self.question.trim().is_empty() {
@@ -540,7 +550,7 @@ impl TutorApp {
                         let mut messages = request.messages.clone();
                         messages.push(ChatMessage::assistant(reply.text.clone()));
                         match &mut s.chat {
-                            Some(chat) if question.is_some() => {
+                            Some(chat) if let Some(question) = question => {
                                 chat.messages = messages;
                                 chat.turns.push((question, reply.text));
                                 chat.cost += cost;
@@ -549,7 +559,9 @@ impl TutorApp {
                                 s.chat = Some(Chat {
                                     base: request,
                                     messages,
-                                    turns: vec![(None, reply.text)],
+                                    explanation: Explanation::parse(&reply.text),
+                                    expanded: false,
+                                    turns: Vec::new(),
                                     model_label: reply.model.label(),
                                     cost,
                                 });
@@ -871,10 +883,27 @@ impl TutorApp {
         let mut expl = column![].spacing(6).padding(padding::right(12));
         match state.and_then(|s| s.chat.as_ref()) {
             Some(chat) => {
-                for (q, a) in &chat.turns {
-                    if let Some(q) = q {
-                        expl = expl.push(text(format!("You: {q}")).font(italic()));
+                let e = &chat.explanation;
+                expl = expl.push(text(&e.headline).font(bold()));
+                if !e.key_idea.is_empty() {
+                    expl = expl.push(text(&e.key_idea));
+                }
+                if !e.better.is_empty() {
+                    expl = expl.push(text(format!("Better: {}", e.better)));
+                }
+                if !e.details.is_empty() {
+                    expl = expl.push(
+                        button(text(if chat.expanded { "Less" } else { "More" }).size(13))
+                            .style(button::text)
+                            .padding(0)
+                            .on_press(Message::ToggleDetails(id)),
+                    );
+                    if chat.expanded {
+                        expl = expl.push(text(&e.details));
                     }
+                }
+                for (q, a) in &chat.turns {
+                    expl = expl.push(text(format!("You: {q}")).font(italic()));
                     expl = expl.push(text(a));
                 }
                 expl = expl.push(
