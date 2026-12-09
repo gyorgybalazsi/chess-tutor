@@ -117,6 +117,8 @@ pub enum Message {
     QuestionChanged(String),
     Ask,
     PlayUci(String),
+    /// Plays engine-line moves (UCI) from the current node.
+    PlayLine(Vec<String>),
     Goto(NodeId),
     PromoteLine(NodeId),
     // Import dialog.
@@ -392,6 +394,12 @@ impl TutorApp {
             Message::PlayUci(u) => {
                 if let Ok(m) = uci_to_move(self.tree.position(), &u) {
                     self.play(m);
+                }
+            }
+            Message::PlayLine(ucis) => {
+                if self.tree.play_line(&ucis).is_ok() {
+                    self.view.selected = None;
+                    self.view.promotion_choices.clear();
                 }
             }
             Message::Goto(n) => {
@@ -928,28 +936,56 @@ impl TutorApp {
         col = col.push(text("Engine lines here").font(bold()));
         if let Some(pos) = state.and_then(|s| s.position.as_ref()) {
             for c in &pos.candidates {
-                col = col.push(
-                    row![
-                        text(&c.eval_text).font(Font {
-                            weight: Weight::Bold,
-                            ..Font::MONOSPACE
-                        }),
-                        tooltip(
-                            button(text(&c.san))
-                                .style(button::text)
-                                .padding([0, 2])
-                                .on_press(Message::PlayUci(c.uci.clone())),
-                            container(text("Play this move").size(13))
-                                .padding(4)
-                                .style(container::rounded_box),
-                            tooltip::Position::Top,
-                        ),
-                        text(&c.line).style(text::secondary),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .wrap(),
-                );
+                let mut line = row![
+                    text(&c.eval_text).font(Font {
+                        weight: Weight::Bold,
+                        ..Font::MONOSPACE
+                    }),
+                    tooltip(
+                        button(text(&c.san))
+                            .style(button::text)
+                            .padding([0, 2])
+                            .on_press(Message::PlayUci(c.uci.clone())),
+                        container(text("Play this move").size(13))
+                            .padding(4)
+                            .style(container::rounded_box),
+                        tooltip::Position::Top,
+                    ),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center);
+                // Each move of the line plays the line up to that move.
+                let ucis: Vec<String> = c.facts.moves.iter().map(|m| m.uci.clone()).collect();
+                let mut number = node.position.fullmoves().get();
+                let mut white = node.position.turn().is_white();
+                for (i, m) in c.facts.moves.iter().enumerate() {
+                    let label = if white {
+                        Some(format!("{number}."))
+                    } else if i == 0 {
+                        Some(format!("{number}..."))
+                    } else {
+                        None
+                    };
+                    if let Some(label) = label {
+                        let pad = if i == 0 {
+                            padding::left(4)
+                        } else {
+                            padding::left(0)
+                        };
+                        line = line.push(container(text(label).style(text::secondary)).padding(pad));
+                    }
+                    line = line.push(
+                        button(text(&m.san).style(text::secondary))
+                            .style(button::text)
+                            .padding([0, 2])
+                            .on_press(Message::PlayLine(ucis[..=i].to_vec())),
+                    );
+                    if !white {
+                        number += 1;
+                    }
+                    white = !white;
+                }
+                col = col.push(line.wrap());
             }
         }
 
