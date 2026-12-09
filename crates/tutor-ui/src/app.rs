@@ -967,7 +967,11 @@ impl TutorApp {
                         None
                     };
                     if let Some(label) = label {
-                        let pad = if i == 0 { padding::left(4) } else { padding::left(0) };
+                        let pad = if i == 0 {
+                            padding::left(4)
+                        } else {
+                            padding::left(0)
+                        };
                         line = line.push(container(text(label).style(text::secondary)).padding(pad));
                     }
                     line = line.push(
