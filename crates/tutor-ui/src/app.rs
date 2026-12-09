@@ -1,5 +1,5 @@
 //! The application window: board on the left, engine lines, explanation and
-//! move list on the right.
+//! move list on the right, in a resizable split.
 
 use std::{
     collections::HashMap,
@@ -9,25 +9,37 @@ use std::{
 
 use chess_core::{
     analysis::{AnalysisConfig, MoveReport, PositionAnalysis},
-    claude::{ClaudeClient, Message, Request},
+    claude::{ClaudeClient, Message as ChatMessage, Request},
     engine::{SearchLimit, find_stockfish},
     eval::MoveClass,
     import::load_text,
     prompt,
     screenshot::{ScreenshotResult, with_other_side_to_move},
     secrets::{KeySource, OP_REF_VAR, load_api_key},
-    shakmaty::{Move, Position},
+    shakmaty::{Move, Position, Role},
     tree::{GameTree, NodeId, fen_of, uci_to_move},
 };
-use eframe::egui::{self, Color32, RichText};
-
-use crate::{
-    board::{BoardInput, BoardView, board_ui},
-    worker::{
-        ClaudeEvent, EngineEvent, EngineJob, ParentInfo, spawn_claude_request, spawn_engine_worker,
-        spawn_screenshot_request,
+use iced::{
+    Alignment, Color, Element, Font, Length, Subscription, Task, clipboard,
+    font::{Style as FontStyle, Weight},
+    keyboard::{self, Key, key::Named},
+    padding,
+    widget::{
+        button, canvas, center, checkbox, column, container, mouse_area, opaque, pane_grid, responsive, row,
+        rule, scrollable, slider, space, stack, text, text_editor, text_input, tooltip,
     },
 };
+
+use crate::{
+    board::{BAR_GAP, BAR_WIDTH, Board, BoardEvent, BoardView, ClickOutcome},
+    worker::{
+        ClaudeEvent, EngineEvent, EngineJob, EngineOutput, ParentInfo, claude_request, engine_stream,
+        screenshot_request,
+    },
+};
+
+const IMPORT_EDITOR: &str = "import-text";
+const ERROR: Color = Color::from_rgb8(200, 80, 60);
 
 #[derive(Default)]
 struct NodeState {
@@ -44,7 +56,7 @@ struct NodeState {
 
 struct Chat {
     base: Request,
-    messages: Vec<Message>,
+    messages: Vec<ChatMessage>,
     /// (question, answer); the first entry has no question.
     turns: Vec<(Option<String>, String)>,
     model_label: &'static str,
@@ -63,10 +75,72 @@ enum ScreenshotState {
     Idle,
     Reading,
     Review {
-        result: Box<ScreenshotResult>,
+        result: Arc<ScreenshotResult>,
         fen: String,
     },
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PaneKind {
+    Board,
+    Analysis,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Nav {
+    Start,
+    Back,
+    Forward,
+    End,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Engine(EngineOutput),
+    Claude(ClaudeEvent),
+    Board(BoardEvent),
+    Promote(Move),
+    CancelPromotion,
+    Nav(Nav),
+    PaneResized(pane_grid::ResizeEvent),
+    // Top bar.
+    NewGame,
+    OpenImport,
+    PickScreenshot,
+    CopyFen,
+    CopyPgn,
+    Flip,
+    ToggleSettings,
+    // Right panel.
+    Explain(NodeId),
+    QuestionChanged(String),
+    Ask,
+    PlayUci(String),
+    Goto(NodeId),
+    PromoteLine(NodeId),
+    // Import dialog.
+    ImportEdit(text_editor::Action),
+    ImportLoad,
+    ImportClose,
+    // Screenshot dialog.
+    ShotFen(String),
+    ShotLoad,
+    ShotSwitchSide,
+    ShotClose,
+    // Settings dialog.
+    Depth(u32),
+    MultiPv(u32),
+    AutoExplain(bool),
+    ShowArrow(bool),
+    StockfishPath(String),
+    RestartEngine,
+}
+
+impl From<BoardEvent> for Message {
+    fn from(ev: BoardEvent) -> Message {
+        Message::Board(ev)
+    }
 }
 
 pub struct TutorApp {
@@ -76,28 +150,23 @@ pub struct TutorApp {
     view: BoardView,
     settings: Settings,
     show_settings: bool,
-    engine_tx: mpsc::Sender<EngineJob>,
-    engine_rx: mpsc::Receiver<EngineEvent>,
+    /// Set once the engine subscription has started its worker.
+    engine_tx: Option<mpsc::Sender<EngineJob>>,
     engine_status: Result<String, String>,
     claude: Option<Arc<ClaudeClient>>,
     claude_status: String,
-    claude_tx: mpsc::Sender<ClaudeEvent>,
-    claude_rx: mpsc::Receiver<ClaudeEvent>,
     session_cost: f64,
-    import_text: Option<String>,
+    import: Option<text_editor::Content>,
     import_error: Option<String>,
     screenshot: ScreenshotState,
     question: String,
-    glyphs: bool,
+    glyph_font: Option<Font>,
+    panes: pane_grid::State<PaneKind>,
     toast: Option<String>,
 }
 
 impl TutorApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> TutorApp {
-        let glyphs = crate::install_chess_font(&cc.egui_ctx);
-        let stockfish = find_stockfish();
-        let (engine_tx, engine_rx) = spawn_engine_worker(stockfish.clone(), cc.egui_ctx.clone());
-        let (claude_tx, claude_rx) = mpsc::channel();
+    pub fn new(glyph_font: Option<Font>) -> TutorApp {
         // The key is read once, from 1Password, and kept only in memory.
         let (claude, claude_status) = match load_api_key() {
             Ok((key, source)) => (
@@ -121,6 +190,12 @@ impl TutorApp {
             }
             None => GameTree::default(),
         };
+        let panes = pane_grid::State::with_configuration(pane_grid::Configuration::Split {
+            axis: pane_grid::Axis::Vertical,
+            ratio: 0.62,
+            a: Box::new(pane_grid::Configuration::Pane(PaneKind::Board)),
+            b: Box::new(pane_grid::Configuration::Pane(PaneKind::Analysis)),
+        });
         TutorApp {
             tree,
             generation: 0,
@@ -131,24 +206,43 @@ impl TutorApp {
                 multipv: 3,
                 auto_explain: true,
                 show_arrow: true,
-                stockfish_path: stockfish.map(|p| p.display().to_string()).unwrap_or_default(),
+                // The engine worker runs its own search; this is only the
+                // path shown in Settings.
+                stockfish_path: find_stockfish()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
             },
             show_settings: false,
-            engine_tx,
-            engine_rx,
+            engine_tx: None,
             engine_status: Err("starting engine…".into()),
             claude,
             claude_status,
-            claude_tx,
-            claude_rx,
             session_cost: 0.0,
-            import_text: None,
+            import: None,
             import_error: None,
             screenshot: ScreenshotState::Idle,
             question: String::new(),
-            glyphs,
+            glyph_font,
+            panes,
             toast,
         }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let keys = keyboard::listen().filter_map(|ev| match ev {
+            keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                ..
+            } => match named {
+                Named::ArrowLeft => Some(Message::Nav(Nav::Back)),
+                Named::ArrowRight => Some(Message::Nav(Nav::Forward)),
+                Named::Home => Some(Message::Nav(Nav::Start)),
+                Named::End => Some(Message::Nav(Nav::End)),
+                _ => None,
+            },
+            _ => None,
+        });
+        Subscription::batch([Subscription::run(engine_stream).map(Message::Engine), keys])
     }
 
     fn config(&self) -> AnalysisConfig {
@@ -179,7 +273,10 @@ impl TutorApp {
 
     /// Asks the engine for whatever the current node is missing.
     fn ensure_analysis(&mut self) {
-        if !self.engine_running() {
+        let Some(engine_tx) = &self.engine_tx else {
+            return;
+        };
+        if self.engine_status.is_err() {
             return;
         }
         let id = self.tree.current();
@@ -201,7 +298,7 @@ impl TutorApp {
             }),
             _ => None,
         };
-        let _ = self.engine_tx.send(EngineJob::Analyse {
+        let _ = engine_tx.send(EngineJob::Analyse {
             generation: self.generation,
             node: id,
             position: node.position.clone(),
@@ -211,125 +308,283 @@ impl TutorApp {
         });
     }
 
-    fn handle_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.engine_rx.try_recv() {
-            match ev {
-                EngineEvent::Ready(name) => {
-                    self.engine_status = Ok(name);
+    /// Explains the current move automatically once its engine report is in.
+    fn auto_explain(&mut self) -> Task<Message> {
+        let id = self.tree.current();
+        if self.settings.auto_explain
+            && self.claude.is_some()
+            && let Some(s) = self.nodes.get(&id)
+            && s.report.is_some()
+            && s.chat.is_none()
+            && !s.claude_pending
+            && s.claude_error.is_none()
+        {
+            return self.request_explanation(id);
+        }
+        Task::none()
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.ensure_analysis();
+        Task::batch([task, self.auto_explain()])
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Engine(EngineOutput::Connected(tx)) => self.engine_tx = Some(tx),
+            Message::Engine(EngineOutput::Event(ev)) => self.engine_event(ev),
+            Message::Claude(ev) => self.claude_event(ev),
+            Message::Board(BoardEvent::Clicked(sq)) => {
+                let position = self.tree.position().clone();
+                if let ClickOutcome::Play(m) = self.view.click(&position, sq) {
+                    self.play(m);
+                }
+            }
+            Message::Board(BoardEvent::Cancel) => self.view.selected = None,
+            Message::Promote(m) => {
+                self.view.promotion_choices.clear();
+                self.play(m);
+            }
+            Message::CancelPromotion => self.view.promotion_choices.clear(),
+            Message::Nav(nav) => {
+                match nav {
+                    Nav::Start => self.tree.to_start(),
+                    Nav::Back => {
+                        self.tree.back();
+                    }
+                    Nav::Forward => {
+                        self.tree.forward();
+                    }
+                    Nav::End => self.tree.to_end(),
+                }
+                self.view.selected = None;
+                self.view.promotion_choices.clear();
+            }
+            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                self.panes.resize(split, ratio.clamp(0.3, 0.75));
+            }
+            Message::NewGame => self.load_tree(GameTree::default()),
+            Message::OpenImport => {
+                self.import = Some(text_editor::Content::new());
+                self.import_error = None;
+                return iced::widget::operation::focus(IMPORT_EDITOR);
+            }
+            Message::PickScreenshot => return self.pick_screenshot(),
+            Message::CopyFen => {
+                self.toast = Some("FEN copied".into());
+                return clipboard::write(self.tree.current_fen());
+            }
+            Message::CopyPgn => {
+                self.toast = Some("PGN copied".into());
+                return clipboard::write(self.tree.to_pgn());
+            }
+            Message::Flip => self.view.flipped = !self.view.flipped,
+            Message::ToggleSettings => self.show_settings = !self.show_settings,
+            Message::Explain(n) => return self.request_explanation(n),
+            Message::QuestionChanged(q) => self.question = q,
+            Message::Ask => {
+                if !self.question.trim().is_empty() {
+                    let q = std::mem::take(&mut self.question);
+                    return self.ask_follow_up(self.tree.current(), q);
+                }
+            }
+            Message::PlayUci(u) => {
+                if let Ok(m) = uci_to_move(self.tree.position(), &u) {
+                    self.play(m);
+                }
+            }
+            Message::Goto(n) => {
+                self.tree.set_current(n);
+                self.view.selected = None;
+                self.view.promotion_choices.clear();
+            }
+            Message::PromoteLine(n) => self.tree.promote_to_mainline(n),
+            Message::ImportEdit(action) => {
+                if let Some(content) = &mut self.import {
+                    content.perform(action);
+                }
+            }
+            Message::ImportLoad => {
+                if let Some(content) = &self.import {
+                    match load_text(&content.text()) {
+                        Ok(tree) => {
+                            self.import = None;
+                            self.load_tree(tree);
+                        }
+                        Err(e) => self.import_error = Some(e.to_string()),
+                    }
+                }
+            }
+            Message::ImportClose => self.import = None,
+            Message::ShotFen(new) => {
+                if let ScreenshotState::Review { fen, .. } = &mut self.screenshot {
+                    *fen = new;
+                }
+            }
+            Message::ShotLoad => {
+                if let ScreenshotState::Review { result, fen } = &self.screenshot {
+                    let loaded = match (&result.tree, *fen == result.reading.fen) {
+                        (Ok(tree), true) => Ok(tree.clone()),
+                        _ => load_text(fen).map_err(|e| e.to_string()),
+                    };
+                    match loaded {
+                        Ok(tree) => {
+                            self.screenshot = ScreenshotState::Idle;
+                            self.load_tree(tree);
+                        }
+                        Err(e) => self.toast = Some(e),
+                    }
+                }
+            }
+            Message::ShotSwitchSide => {
+                if let ScreenshotState::Review { fen, .. } = &mut self.screenshot
+                    && let Ok(t) = load_text(fen)
+                {
+                    match with_other_side_to_move(t.position()) {
+                        Some(p) => *fen = fen_of(&p),
+                        None => {
+                            self.toast =
+                                Some("the other side cannot be to move here (a king is in check)".into())
+                        }
+                    }
+                }
+            }
+            Message::ShotClose => self.screenshot = ScreenshotState::Idle,
+            Message::Depth(d) => {
+                if d != self.settings.depth {
+                    self.settings.depth = d;
                     self.reset_analysis();
                 }
-                EngineEvent::Failed(msg) => self.engine_status = Err(msg),
-                EngineEvent::Position {
-                    generation,
-                    node,
-                    analysis,
-                } if generation == self.generation => {
-                    let s = self.nodes.entry(node).or_default();
-                    s.position = Some(analysis);
-                    if self.tree.node(node).mv.is_none() || s.report.is_some() {
-                        s.engine_pending = false;
-                    }
+            }
+            Message::MultiPv(n) => {
+                if n != self.settings.multipv {
+                    self.settings.multipv = n;
+                    self.reset_analysis();
                 }
-                EngineEvent::Move {
-                    generation,
-                    node,
-                    report,
-                } if generation == self.generation => {
-                    self.nodes.entry(node).or_default().report = Some(*report);
+            }
+            Message::AutoExplain(on) => self.settings.auto_explain = on,
+            Message::ShowArrow(on) => self.settings.show_arrow = on,
+            Message::StockfishPath(p) => self.settings.stockfish_path = p,
+            Message::RestartEngine => {
+                if let Some(tx) = &self.engine_tx {
+                    self.engine_status = Err("starting engine…".into());
+                    let _ = tx.send(EngineJob::Restart(PathBuf::from(
+                        self.settings.stockfish_path.trim(),
+                    )));
                 }
-                EngineEvent::Dropped { generation, node } if generation == self.generation => {
-                    self.nodes.entry(node).or_default().engine_pending = false;
-                }
-                EngineEvent::Error {
-                    generation,
-                    node,
-                    message,
-                } if generation == self.generation => {
-                    let s = self.nodes.entry(node).or_default();
+            }
+        }
+        Task::none()
+    }
+
+    fn engine_event(&mut self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Ready(name) => {
+                self.engine_status = Ok(name);
+                self.reset_analysis();
+            }
+            EngineEvent::Failed(msg) => self.engine_status = Err(msg),
+            EngineEvent::Position {
+                generation,
+                node,
+                analysis,
+            } if generation == self.generation => {
+                let s = self.nodes.entry(node).or_default();
+                s.position = Some(analysis);
+                if self.tree.node(node).mv.is_none() || s.report.is_some() {
                     s.engine_pending = false;
-                    s.engine_error = Some(message);
-                }
-                _ => {}
-            }
-        }
-        while let Ok(ev) = self.claude_rx.try_recv() {
-            match ev {
-                ClaudeEvent::Explanation {
-                    generation,
-                    node,
-                    request,
-                    result,
-                } => {
-                    if generation != self.generation {
-                        continue;
-                    }
-                    let s = self.nodes.entry(node).or_default();
-                    s.claude_pending = false;
-                    match result {
-                        Ok(reply) => {
-                            let cost = reply.usage.cost(reply.model);
-                            self.session_cost += cost;
-                            let question = (request.messages.len() > 1).then(|| self.question_from(&request));
-                            let s = self.nodes.entry(node).or_default();
-                            let mut messages = request.messages.clone();
-                            messages.push(Message::assistant(reply.text.clone()));
-                            match &mut s.chat {
-                                Some(chat) if question.is_some() => {
-                                    chat.messages = messages;
-                                    chat.turns.push((question, reply.text));
-                                    chat.cost += cost;
-                                }
-                                _ => {
-                                    s.chat = Some(Chat {
-                                        base: request,
-                                        messages,
-                                        turns: vec![(None, reply.text)],
-                                        model_label: reply.model.label(),
-                                        cost,
-                                    });
-                                }
-                            }
-                            s.claude_error = None;
-                        }
-                        Err(e) => s.claude_error = Some(e),
-                    }
-                }
-                ClaudeEvent::Screenshot(result) => {
-                    self.screenshot = match result {
-                        Ok(result) => {
-                            self.session_cost += result.usage.cost(chess_core::claude::Model::Haiku);
-                            let fen = result.reading.fen.clone();
-                            ScreenshotState::Review {
-                                result: Box::new(result),
-                                fen,
-                            }
-                        }
-                        Err(e) => ScreenshotState::Failed(e),
-                    };
                 }
             }
+            EngineEvent::Move {
+                generation,
+                node,
+                report,
+            } if generation == self.generation => {
+                self.nodes.entry(node).or_default().report = Some(*report);
+            }
+            EngineEvent::Dropped { generation, node } if generation == self.generation => {
+                self.nodes.entry(node).or_default().engine_pending = false;
+            }
+            EngineEvent::Error {
+                generation,
+                node,
+                message,
+            } if generation == self.generation => {
+                let s = self.nodes.entry(node).or_default();
+                s.engine_pending = false;
+                s.engine_error = Some(message);
+            }
+            _ => {}
         }
-        let _ = ctx;
     }
 
-    fn question_from(&self, request: &Request) -> String {
-        // The last user message starts with the question itself.
-        request
-            .messages
-            .last()
-            .and_then(|m| m.content.as_str())
-            .map(|s| s.split("\n\n(Answer from").next().unwrap_or(s).to_string())
-            .unwrap_or_default()
+    fn claude_event(&mut self, ev: ClaudeEvent) {
+        match ev {
+            ClaudeEvent::Explanation {
+                generation,
+                node,
+                request,
+                result,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(reply) => {
+                        let cost = reply.usage.cost(reply.model);
+                        self.session_cost += cost;
+                        let question = (request.messages.len() > 1).then(|| question_from(&request));
+                        let s = self.nodes.entry(node).or_default();
+                        s.claude_pending = false;
+                        let mut messages = request.messages.clone();
+                        messages.push(ChatMessage::assistant(reply.text.clone()));
+                        match &mut s.chat {
+                            Some(chat) if question.is_some() => {
+                                chat.messages = messages;
+                                chat.turns.push((question, reply.text));
+                                chat.cost += cost;
+                            }
+                            _ => {
+                                s.chat = Some(Chat {
+                                    base: request,
+                                    messages,
+                                    turns: vec![(None, reply.text)],
+                                    model_label: reply.model.label(),
+                                    cost,
+                                });
+                            }
+                        }
+                        s.claude_error = None;
+                    }
+                    Err(e) => {
+                        let s = self.nodes.entry(node).or_default();
+                        s.claude_pending = false;
+                        s.claude_error = Some(e);
+                    }
+                }
+            }
+            ClaudeEvent::Screenshot(result) => {
+                self.screenshot = match result {
+                    Ok(result) => {
+                        self.session_cost += result.usage.cost(chess_core::claude::Model::Haiku);
+                        let fen = result.reading.fen.clone();
+                        ScreenshotState::Review { result, fen }
+                    }
+                    Err(e) => ScreenshotState::Failed(e),
+                };
+            }
+        }
     }
 
-    fn request_explanation(&mut self, ctx: &egui::Context, node: NodeId) {
+    fn request_explanation(&mut self, node: NodeId) -> Task<Message> {
         let Some(client) = self.claude.clone() else {
-            return;
+            return Task::none();
         };
         let engine_running = self.engine_running();
         let s = self.nodes.entry(node).or_default();
         if s.claude_pending {
-            return;
+            return Task::none();
         }
         let request = if let Some(report) = &s.report {
             prompt::explain_move(report)
@@ -343,36 +598,30 @@ impl TutorApp {
                 .unwrap_or_default();
             prompt::explain_without_engine(&fen_of(&n.position), &parent_hist, n.san.as_deref())
         } else {
-            return;
+            return Task::none();
         };
         s.claude_pending = true;
         s.claude_error = None;
-        spawn_claude_request(
-            client,
-            request,
-            self.generation,
-            node,
-            self.claude_tx.clone(),
-            ctx.clone(),
-        );
+        Task::perform(
+            claude_request(client, request, self.generation, node),
+            Message::Claude,
+        )
     }
 
-    fn ask_follow_up(&mut self, ctx: &egui::Context, node: NodeId, question: String) {
+    fn ask_follow_up(&mut self, node: NodeId, question: String) -> Task<Message> {
         let Some(client) = self.claude.clone() else {
-            return;
+            return Task::none();
         };
         let s = self.nodes.entry(node).or_default();
-        let Some(chat) = &s.chat else { return };
+        let Some(chat) = &s.chat else {
+            return Task::none();
+        };
         let request = prompt::follow_up(&chat.base, &chat.messages, &question);
         s.claude_pending = true;
-        spawn_claude_request(
-            client,
-            request,
-            self.generation,
-            node,
-            self.claude_tx.clone(),
-            ctx.clone(),
-        );
+        Task::perform(
+            claude_request(client, request, self.generation, node),
+            Message::Claude,
+        )
     }
 
     fn play(&mut self, m: Move) {
@@ -381,249 +630,356 @@ impl TutorApp {
         }
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("New game").clicked() {
-                self.load_tree(GameTree::default());
-            }
-            if ui.button("Load FEN / PGN…").clicked() {
-                self.import_text = Some(String::new());
-                self.import_error = None;
-            }
-            let shot = ui.add_enabled(self.claude.is_some(), egui::Button::new("Load screenshot…"));
-            if shot.clicked() {
-                self.pick_screenshot(ctx);
-            }
-            ui.separator();
-            if ui.button("Copy FEN").clicked() {
-                ctx.copy_text(self.tree.current_fen());
-                self.toast = Some("FEN copied".into());
-            }
-            if ui.button("Copy PGN").clicked() {
-                ctx.copy_text(self.tree.to_pgn());
-                self.toast = Some("PGN copied".into());
-            }
-            if ui.button("Flip board").clicked() {
-                self.view.flipped = !self.view.flipped;
-            }
-            ui.separator();
-            if ui.button("Settings").clicked() {
-                self.show_settings = !self.show_settings;
-            }
-        });
-    }
-
-    fn pick_screenshot(&mut self, ctx: &egui::Context) {
+    fn pick_screenshot(&mut self) -> Task<Message> {
         let Some(client) = self.claude.clone() else {
-            return;
+            return Task::none();
         };
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
             .pick_file()
         else {
-            return;
+            return Task::none();
         };
         match std::fs::read(&path) {
             Ok(bytes) => {
                 self.screenshot = ScreenshotState::Reading;
-                spawn_screenshot_request(client, bytes, self.claude_tx.clone(), ctx.clone());
+                Task::perform(screenshot_request(client, bytes), Message::Claude)
             }
             Err(e) => {
-                self.screenshot = ScreenshotState::Failed(format!("could not read {}: {e}", path.display()))
+                self.screenshot = ScreenshotState::Failed(format!("could not read {}: {e}", path.display()));
+                Task::none()
             }
         }
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            match &self.engine_status {
-                Ok(name) => ui.label(format!("Engine: {name}, depth {}", self.settings.depth)),
-                Err(e) => ui.colored_label(Color32::from_rgb(200, 80, 60), format!("Engine: {e}")),
+    // ----- View -----
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let grid = pane_grid(&self.panes, |_, kind, _| {
+            let body = match kind {
+                PaneKind::Board => self.board_pane(),
+                PaneKind::Analysis => self.right_panel(),
             };
-            ui.separator();
-            ui.label(&self.claude_status);
-            ui.separator();
-            ui.label(format!("Claude cost this session: ${:.4}", self.session_cost));
-            if let Some(t) = &self.toast {
-                ui.separator();
-                ui.label(t);
-            }
-        });
+            pane_grid::Content::new(container(body).padding(8))
+        })
+        .spacing(6)
+        .on_resize(10, Message::PaneResized);
+
+        let mut base: Element<'_, Message> = column![
+            container(self.top_bar()).padding([6, 8]),
+            rule::horizontal(1),
+            grid,
+            rule::horizontal(1),
+            container(self.status_bar()).padding([4, 8]),
+        ]
+        .into();
+
+        if let Some(content) = &self.import {
+            base = modal(base, self.import_dialog(content), Some(Message::ImportClose));
+        }
+        if let Some((dialog, on_blur)) = self.screenshot_dialog() {
+            base = modal(base, dialog, on_blur);
+        }
+        if self.show_settings {
+            base = modal(base, self.settings_dialog(), Some(Message::ToggleSettings));
+        }
+        base
     }
 
-    fn right_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let id = self.tree.current();
-        let node = self.tree.node(id).clone();
-        let mut action: Option<Action> = None;
+    fn top_bar(&self) -> Element<'_, Message> {
+        row![
+            button("New game").on_press(Message::NewGame),
+            button("Load FEN / PGN…").on_press(Message::OpenImport),
+            button("Load screenshot…")
+                .on_press_maybe(self.claude.is_some().then_some(Message::PickScreenshot)),
+            rule::vertical(1),
+            button("Copy FEN").on_press(Message::CopyFen),
+            button("Copy PGN").on_press(Message::CopyPgn),
+            button("Flip board").on_press(Message::Flip),
+            rule::vertical(1),
+            button("Settings").on_press(Message::ToggleSettings),
+        ]
+        .spacing(6)
+        .height(Length::Shrink)
+        .align_y(Alignment::Center)
+        .wrap()
+        .into()
+    }
 
-        // Header: the move just played and its verdict.
+    fn status_bar(&self) -> Element<'_, Message> {
+        let engine = match &self.engine_status {
+            Ok(name) => text(format!("Engine: {name}, depth {}", self.settings.depth)),
+            Err(e) => text(format!("Engine: {e}")).color(ERROR),
+        };
+        let mut items: Vec<Element<'_, Message>> = vec![
+            engine.size(13).into(),
+            text(&self.claude_status).size(13).into(),
+            text(format!("Claude cost this session: ${:.4}", self.session_cost))
+                .size(13)
+                .into(),
+        ];
+        if let Some(t) = &self.toast {
+            items.push(text(t).size(13).into());
+        }
+        let mut row = row![].spacing(10).align_y(Alignment::Center);
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                row = row.push(container(rule::vertical(1)).height(14));
+            }
+            row = row.push(item);
+        }
+        row.wrap().into()
+    }
+
+    fn board_pane(&self) -> Element<'_, Message> {
+        responsive(move |size| {
+            let id = self.tree.current();
+            let node = self.tree.node(id);
+            let analysis = self.nodes.get(&id).and_then(|s| s.position.as_ref());
+            let best = if self.settings.show_arrow {
+                analysis
+                    .and_then(|a| a.best())
+                    .and_then(|c| uci_to_move(&node.position, &c.uci).ok())
+            } else {
+                None
+            };
+            let side = (size.width - BAR_WIDTH - BAR_GAP)
+                .min(size.height - 90.0)
+                .max(160.0);
+            let board = canvas(Board {
+                position: &node.position,
+                last_move: node.mv,
+                best,
+                eval: analysis.and_then(|a| a.eval),
+                flipped: self.view.flipped,
+                selected: self.view.selected,
+                glyph_font: self.glyph_font,
+            })
+            .width(side + BAR_WIDTH + BAR_GAP)
+            .height(side);
+
+            let mut col = column![board].spacing(8);
+            if !self.view.promotion_choices.is_empty() {
+                let mut promo = row![text("Promote to:")].spacing(6).align_y(Alignment::Center);
+                for &m in &self.view.promotion_choices {
+                    let name = match m.promotion() {
+                        Some(Role::Queen) => "Queen",
+                        Some(Role::Rook) => "Rook",
+                        Some(Role::Bishop) => "Bishop",
+                        Some(Role::Knight) => "Knight",
+                        _ => "?",
+                    };
+                    promo = promo.push(button(name).on_press(Message::Promote(m)));
+                }
+                promo = promo.push(
+                    button("Cancel")
+                        .style(button::secondary)
+                        .on_press(Message::CancelPromotion),
+                );
+                col = col.push(promo);
+            }
+            let nav = |label: &'static str, tip: &'static str, nav: Nav| {
+                tooltip(
+                    button(text(label).font(self.symbol_font())).on_press(Message::Nav(nav)),
+                    container(text(tip).size(13))
+                        .padding(4)
+                        .style(container::rounded_box),
+                    tooltip::Position::Bottom,
+                )
+            };
+            let to_move = if node.position.turn().is_white() {
+                "White"
+            } else {
+                "Black"
+            };
+            col = col.push(
+                row![
+                    nav("|◀", "Start (Home)", Nav::Start),
+                    nav("◀", "Back (←)", Nav::Back),
+                    nav("▶", "Forward (→)", Nav::Forward),
+                    nav("▶|", "End (End)", Nav::End),
+                    text(format!("{to_move} to move")),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+            col.into()
+        })
+        .into()
+    }
+
+    fn symbol_font(&self) -> Font {
+        self.glyph_font.unwrap_or_default()
+    }
+
+    fn right_panel(&self) -> Element<'_, Message> {
+        let id = self.tree.current();
+        let node = self.tree.node(id);
         let state = self.nodes.get(&id);
         let report = state.and_then(|s| s.report.as_ref());
+        let mut col = column![].spacing(6);
+
+        // Header: the move just played and its verdict.
         match (&node.san, report) {
             (Some(san), Some(r)) => {
                 let parent = &self.tree.node(node.parent.expect("move has parent")).position;
                 let number = parent.fullmoves().get();
                 let dots = if parent.turn().is_white() { "." } else { "..." };
-                ui.horizontal(|ui| {
-                    ui.heading(format!("{number}{dots} {san}"));
-                    let class = r.played.classification;
-                    ui.label(RichText::new(class.label()).strong().color(class_color(class)));
-                    ui.label(format!("eval {}", r.played.eval_text));
-                });
+                let class = r.played.classification;
+                col = col.push(
+                    row![
+                        text(format!("{number}{dots} {san}")).size(22),
+                        text(class.label()).font(bold()).color(class_color(class)),
+                        text(format!("eval {}", r.played.eval_text)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
                 if !r.played.is_engine_choice
                     && let Some(best) = r.position_before.best()
                 {
-                    ui.label(format!(
+                    col = col.push(text(format!(
                         "Engine preferred {} ({}), {} centipawns better.",
                         best.san, best.eval_text, r.played.cp_loss
-                    ));
+                    )));
                 }
                 if let Some(reply) = &r.played.best_reply {
-                    ui.label(format!("Best reply: {reply}   Line: {}", r.played.line));
+                    col = col.push(text(format!("Best reply: {reply}   Line: {}", r.played.line)));
                 }
             }
-            (Some(san), None) => {
-                ui.heading(san);
-            }
-            (None, _) => {
-                ui.heading("Start position");
-            }
+            (Some(san), None) => col = col.push(text(san).size(22)),
+            (None, _) => col = col.push(text("Start position").size(22)),
         }
         if let Some(s) = state {
             if s.engine_pending {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Stockfish is thinking…");
-                });
+                col = col.push(text("Stockfish is thinking…").style(text::secondary));
             }
             if let Some(e) = &s.engine_error {
-                ui.colored_label(Color32::from_rgb(200, 80, 60), format!("Engine error: {e}"));
+                col = col.push(text(format!("Engine error: {e}")).color(ERROR));
             }
         }
         if let Some(over) = state
             .and_then(|s| s.position.as_ref())
             .and_then(|p| p.game_over.as_ref())
         {
-            ui.label(RichText::new(format!("Game over: {over}")).strong());
+            col = col.push(text(format!("Game over: {over}")).font(bold()));
         }
 
-        ui.separator();
-        ui.label(RichText::new("Explanation").strong());
+        // Explanation.
+        col = col.push(rule::horizontal(1));
+        col = col.push(text("Explanation").font(bold()));
+        let mut expl = column![].spacing(6).padding(padding::right(12));
+        match state.and_then(|s| s.chat.as_ref()) {
+            Some(chat) => {
+                for (q, a) in &chat.turns {
+                    if let Some(q) = q {
+                        expl = expl.push(text(format!("You: {q}")).font(italic()));
+                    }
+                    expl = expl.push(text(a));
+                }
+                expl = expl.push(
+                    text(format!("{} · ${:.4}", chat.model_label, chat.cost))
+                        .size(12)
+                        .style(text::secondary),
+                );
+            }
+            None => {
+                if self.claude.is_none() {
+                    expl = expl.push(text(format!(
+                        "Explanations need the Anthropic API key from 1Password. Set {OP_REF_VAR}, or create \
+                         op-ref.local from op-ref.example, sign in to the 1Password CLI (op), and restart."
+                    )));
+                } else if !self.settings.auto_explain || node.mv.is_none() {
+                    expl = expl.push(text("Press Explain for Claude's explanation.").style(text::secondary));
+                }
+            }
+        }
+        if state.is_some_and(|s| s.claude_pending) {
+            expl = expl.push(text("Claude is writing…").style(text::secondary));
+        }
+        if let Some(e) = state.and_then(|s| s.claude_error.as_ref()) {
+            expl = expl.push(text(e).color(ERROR));
+        }
+        col = col.push(scrollable(expl).height(Length::FillPortion(3)));
+
         let can_explain = self.claude.is_some()
             && (report.is_some()
                 || (node.mv.is_none() && state.and_then(|s| s.position.as_ref()).is_some())
                 || !self.engine_running());
-        egui::ScrollArea::vertical().id_salt("explanation").max_height(ui.available_height() * 0.5).show(ui, |ui| {
-            let state = self.nodes.get(&id);
-            match state.and_then(|s| s.chat.as_ref()) {
-                Some(chat) => {
-                    for (q, a) in &chat.turns {
-                        if let Some(q) = q {
-                            ui.label(RichText::new(format!("You: {q}")).italics());
-                        }
-                        ui.label(a);
-                        ui.add_space(6.0);
-                    }
-                    ui.label(
-                        RichText::new(format!("{} · ${:.4}", chat.model_label, chat.cost)).small().weak(),
-                    );
-                }
-                None => {
-                    if self.claude.is_none() {
-                        ui.label(format!(
-                            "Explanations need an Anthropic API key. Set {OP_REF_VAR} to its 1Password reference \
-                             (for example op://Private/Anthropic/credential) and restart."
-                        ));
-                    } else if !self.settings.auto_explain || node.mv.is_none() {
-                        ui.label(RichText::new("Press Explain for Claude's explanation.").weak());
-                    }
-                }
-            }
-            if state.is_some_and(|s| s.claude_pending) {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Claude is writing…");
-                });
-            }
-            if let Some(e) = state.and_then(|s| s.claude_error.as_ref()) {
-                ui.colored_label(Color32::from_rgb(200, 80, 60), e);
-            }
-        });
-        ui.horizontal(|ui| {
-            let has_chat = self.nodes.get(&id).is_some_and(|s| s.chat.is_some());
-            let label = if has_chat { "Explain again" } else { "Explain" };
-            if ui.add_enabled(can_explain, egui::Button::new(label)).clicked() {
-                action = Some(Action::Explain(id));
-            }
-            if has_chat {
-                let edit =
-                    ui.add(egui::TextEdit::singleline(&mut self.question).hint_text("Ask a follow-up…"));
-                let send = ui.button("Ask").clicked()
-                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if send && !self.question.trim().is_empty() {
-                    action = Some(Action::FollowUp(id, std::mem::take(&mut self.question)));
-                }
-            }
-        });
+        let has_chat = state.is_some_and(|s| s.chat.is_some());
+        let mut ask = row![
+            button(if has_chat { "Explain again" } else { "Explain" })
+                .on_press_maybe(can_explain.then_some(Message::Explain(id)))
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if has_chat {
+            ask = ask.push(
+                text_input("Ask a follow-up…", &self.question)
+                    .on_input(Message::QuestionChanged)
+                    .on_submit(Message::Ask),
+            );
+            ask = ask.push(button("Ask").on_press(Message::Ask));
+        }
+        col = col.push(ask);
 
-        ui.separator();
-        ui.label(RichText::new("Engine lines here").strong());
-        if let Some(pos) = self.nodes.get(&id).and_then(|s| s.position.as_ref()) {
+        // Engine lines.
+        col = col.push(rule::horizontal(1));
+        col = col.push(text("Engine lines here").font(bold()));
+        if let Some(pos) = state.and_then(|s| s.position.as_ref()) {
             for c in &pos.candidates {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&c.eval_text).monospace().strong());
-                    if ui.link(&c.san).on_hover_text("Play this move").clicked() {
-                        action = Some(Action::PlayUci(c.uci.clone()));
-                    }
-                    ui.label(RichText::new(&c.line).weak());
-                });
+                col = col.push(
+                    row![
+                        text(&c.eval_text).font(Font {
+                            weight: Weight::Bold,
+                            ..Font::MONOSPACE
+                        }),
+                        tooltip(
+                            button(text(&c.san))
+                                .style(button::text)
+                                .padding([0, 2])
+                                .on_press(Message::PlayUci(c.uci.clone())),
+                            container(text("Play this move").size(13))
+                                .padding(4)
+                                .style(container::rounded_box),
+                            tooltip::Position::Top,
+                        ),
+                        text(&c.line).style(text::secondary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                );
             }
         }
 
-        ui.separator();
-        ui.label(RichText::new("Moves").strong());
-        egui::ScrollArea::vertical().id_salt("moves").show(ui, |ui| {
-            if let Some(&first) = self.tree.node(GameTree::ROOT).children.first() {
-                let mut clicked = None;
-                self.render_sequence(ui, first, true, &mut clicked);
-                if let Some(n) = clicked {
-                    action = Some(Action::Goto(n));
-                }
-            } else {
-                ui.label(RichText::new("Play a move on the board.").weak());
+        // Move list.
+        col = col.push(rule::horizontal(1));
+        col = col.push(text("Moves").font(bold()));
+        let mut moves = column![].spacing(2).padding(padding::right(12));
+        if let Some(&first) = self.tree.node(GameTree::ROOT).children.first() {
+            for line in self.render_sequence(first, true) {
+                moves = moves.push(line);
             }
-            if id != GameTree::ROOT
-                && !self.tree.is_mainline(id)
-                && ui.small_button("Promote line to main line").clicked()
-            {
-                action = Some(Action::Promote(id));
-            }
-        });
-
-        match action {
-            Some(Action::Explain(n)) => self.request_explanation(ctx, n),
-            Some(Action::FollowUp(n, q)) => self.ask_follow_up(ctx, n, q),
-            Some(Action::PlayUci(u)) => {
-                if let Ok(m) = uci_to_move(self.tree.position(), &u) {
-                    self.play(m);
-                }
-            }
-            Some(Action::Goto(n)) => self.tree.set_current(n),
-            Some(Action::Promote(n)) => self.tree.promote_to_mainline(n),
-            None => {}
+        } else {
+            moves = moves.push(text("Play a move on the board.").style(text::secondary));
         }
+        if id != GameTree::ROOT && !self.tree.is_mainline(id) {
+            moves = moves.push(
+                button(text("Promote line to main line").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::PromoteLine(id)),
+            );
+        }
+        col = col.push(scrollable(moves).height(Length::FillPortion(2)));
+        col.into()
     }
 
     /// Renders a line starting with the move `first`; variations (siblings)
     /// are shown indented under the move they replace.
-    fn render_sequence(
-        &self,
-        ui: &mut egui::Ui,
-        first: NodeId,
-        show_alts_of_first: bool,
-        clicked: &mut Option<NodeId>,
-    ) {
+    fn render_sequence(&self, first: NodeId, show_alts_of_first: bool) -> Vec<Element<'_, Message>> {
         let tree = &self.tree;
+        let mut out = Vec::new();
         let mut n = first;
         let mut alts = show_alts_of_first;
         loop {
@@ -642,41 +998,47 @@ impl TutorApp {
                     None => break,
                 }
             }
-            ui.horizontal_wrapped(|ui| {
-                for (i, &m) in run.iter().enumerate() {
-                    let node = tree.node(m);
-                    let parent = &tree.node(node.parent.expect("move has parent")).position;
-                    let num = parent.fullmoves().get();
-                    if parent.turn().is_white() {
-                        ui.label(RichText::new(format!("{num}.")).weak());
-                    } else if i == 0 {
-                        ui.label(RichText::new(format!("{num}...")).weak());
-                    }
-                    let mut text = RichText::new(node.san.as_deref().unwrap_or("?"));
-                    if let Some(class) = self
+            let mut line = row![].spacing(2).align_y(Alignment::Center);
+            for (i, &m) in run.iter().enumerate() {
+                let node = tree.node(m);
+                let parent = &tree.node(node.parent.expect("move has parent")).position;
+                let num = parent.fullmoves().get();
+                if parent.turn().is_white() {
+                    line = line.push(text(format!("{num}.")).style(text::secondary));
+                } else if i == 0 {
+                    line = line.push(text(format!("{num}...")).style(text::secondary));
+                }
+                let current = m == tree.current();
+                let mut san = text(node.san.as_deref().unwrap_or("?"));
+                // The highlighted current move keeps the button's own text
+                // colour so it stays readable.
+                if !current
+                    && let Some(class) = self
                         .nodes
                         .get(&m)
                         .and_then(|s| s.report.as_ref())
                         .map(|r| r.played.classification)
-                        && matches!(
-                            class,
-                            MoveClass::Inaccuracy | MoveClass::Mistake | MoveClass::Blunder
-                        )
-                    {
-                        text = text.color(class_color(class));
-                    }
-                    if ui.selectable_label(m == tree.current(), text).clicked() {
-                        *clicked = Some(m);
-                    }
+                    && matches!(
+                        class,
+                        MoveClass::Inaccuracy | MoveClass::Mistake | MoveClass::Blunder
+                    )
+                {
+                    san = san.color(class_color(class));
                 }
-            });
+                line = line.push(
+                    button(san)
+                        .padding([1, 4])
+                        .style(if current { button::primary } else { button::text })
+                        .on_press(Message::Goto(m)),
+                );
+            }
+            out.push(line.wrap().into());
             let last = *run.last().expect("run is not empty");
             if has_alts {
                 let parent = tree.node(last).parent.expect("move has parent");
                 for &v in &tree.node(parent).children[1..] {
-                    ui.indent(("var", v), |ui| {
-                        self.render_sequence(ui, v, false, clicked);
-                    });
+                    let variation = column(self.render_sequence(v, false)).spacing(2);
+                    out.push(container(variation).padding(padding::left(18)).into());
                 }
             }
             match tree.node(last).children.first() {
@@ -684,300 +1046,216 @@ impl TutorApp {
                     n = c;
                     alts = true;
                 }
-                _ => return,
+                _ => return out,
             }
         }
     }
 
-    fn import_window(&mut self, ctx: &egui::Context) {
-        let Some(text) = &mut self.import_text else {
-            return;
-        };
-        let mut open = true;
-        let mut load = false;
-        egui::Window::new("Load FEN or PGN")
-            .open(&mut open)
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                ui.label("Paste a FEN, a PGN, or moves like 1. e4 c5 2. Nf3.");
-                ui.add(
-                    egui::TextEdit::multiline(text)
-                        .desired_rows(10)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if let Some(e) = &self.import_error {
-                    ui.colored_label(Color32::from_rgb(200, 80, 60), e);
-                }
-                load = ui.button("Load").clicked();
-            });
-        if load {
-            match load_text(text) {
-                Ok(tree) => {
-                    self.import_text = None;
-                    self.load_tree(tree);
-                }
-                Err(e) => self.import_error = Some(e.to_string()),
-            }
-        } else if !open {
-            self.import_text = None;
+    fn import_dialog<'a>(&'a self, content: &'a text_editor::Content) -> Element<'a, Message> {
+        let mut col = column![
+            dialog_title("Load FEN or PGN", Some(Message::ImportClose)),
+            text("Paste a FEN, a PGN, or moves like 1. e4 c5 2. Nf3."),
+            text_editor(content)
+                .id(IMPORT_EDITOR)
+                .on_action(Message::ImportEdit)
+                .font(Font::MONOSPACE)
+                .height(220),
+        ]
+        .spacing(8);
+        if let Some(e) = &self.import_error {
+            col = col.push(text(e).color(ERROR));
         }
+        col = col.push(button("Load").on_press(Message::ImportLoad));
+        dialog(col, 560.0)
     }
 
-    fn screenshot_window(&mut self, ctx: &egui::Context) {
-        let mut close = false;
-        let mut load: Option<GameTree> = None;
-        let mut error: Option<String> = None;
-        match &mut self.screenshot {
-            ScreenshotState::Idle => return,
-            ScreenshotState::Reading => {
-                egui::Window::new("Reading screenshot")
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Claude is reading the board…");
-                        });
-                    });
-            }
-            ScreenshotState::Failed(e) => {
-                let e = e.clone();
-                egui::Window::new("Screenshot")
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.colored_label(Color32::from_rgb(200, 80, 60), e);
-                        close = ui.button("Close").clicked();
-                    });
-            }
+    /// The screenshot dialog, if one is showing, and what a click outside it does.
+    fn screenshot_dialog(&self) -> Option<(Element<'_, Message>, Option<Message>)> {
+        match &self.screenshot {
+            ScreenshotState::Idle => None,
+            ScreenshotState::Reading => Some((
+                dialog(
+                    column![
+                        dialog_title("Reading screenshot", None),
+                        text("Claude is reading the board…"),
+                    ]
+                    .spacing(8),
+                    400.0,
+                ),
+                None,
+            )),
+            ScreenshotState::Failed(e) => Some((
+                dialog(
+                    column![
+                        dialog_title("Screenshot", Some(Message::ShotClose)),
+                        text(e).color(ERROR),
+                        button("Close").on_press(Message::ShotClose),
+                    ]
+                    .spacing(8),
+                    480.0,
+                ),
+                Some(Message::ShotClose),
+            )),
             ScreenshotState::Review { result, fen } => {
-                egui::Window::new("Check the position")
-                    .collapsible(false)
-                    .default_width(520.0)
-                    .show(ctx, |ui| {
-                        let r = &result.reading;
-                        ui.label(format!(
-                            "Orientation: {} · Side to move: {} · Castling: {} · Confidence: {}",
-                            r.orientation.replace('_', " "),
-                            r.side_to_move,
-                            r.castling,
-                            r.confidence
-                        ));
-                        if !r.assumptions.is_empty() {
-                            ui.label(RichText::new("Assumptions:").strong());
-                            for a in &r.assumptions {
-                                ui.label(format!("• {a}"));
-                            }
-                        }
-                        if result.used_pgn {
-                            ui.label(format!("Move list read: {}", r.pgn));
-                        }
-                        ui.label("FEN (edit if anything is wrong):");
-                        ui.add(
-                            egui::TextEdit::singleline(fen)
-                                .desired_width(f32::INFINITY)
-                                .code_editor(),
-                        );
-                        if let Err(e) = &result.tree {
-                            ui.colored_label(Color32::from_rgb(200, 80, 60), e);
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button("Load").clicked() {
-                                let unchanged = *fen == r.fen;
-                                match (&result.tree, unchanged) {
-                                    (Ok(tree), true) => load = Some(tree.clone()),
-                                    _ => match load_text(fen) {
-                                        Ok(t) => load = Some(t),
-                                        Err(e) => error = Some(e.to_string()),
-                                    },
-                                }
-                            }
-                            if ui.button("Switch side to move").clicked()
-                                && let Ok(t) = load_text(fen)
-                            {
-                                match with_other_side_to_move(t.position()) {
-                                    Some(p) => *fen = fen_of(&p),
-                                    None => {
-                                        error = Some(
-                                            "the other side cannot be to move here (a king is in check)"
-                                                .into(),
-                                        )
-                                    }
-                                }
-                            }
-                            close = ui.button("Cancel").clicked();
-                        });
-                    });
-            }
-        }
-        if let Some(t) = load {
-            self.screenshot = ScreenshotState::Idle;
-            self.load_tree(t);
-        } else if let Some(e) = error {
-            self.toast = Some(e);
-        } else if close {
-            self.screenshot = ScreenshotState::Idle;
-        }
-    }
-
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_settings {
-            return;
-        }
-        let mut open = true;
-        let mut changed = false;
-        let mut restart = false;
-        egui::Window::new("Settings").open(&mut open).show(ctx, |ui| {
-            changed |= ui
-                .add(egui::Slider::new(&mut self.settings.depth, 8..=30).text("search depth"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut self.settings.multipv, 1..=5).text("candidate moves"))
-                .changed();
-            ui.checkbox(
-                &mut self.settings.auto_explain,
-                "Explain every move automatically",
-            );
-            ui.checkbox(
-                &mut self.settings.show_arrow,
-                "Show the engine's best move as an arrow",
-            );
-            ui.separator();
-            ui.label("Stockfish executable:");
-            ui.text_edit_singleline(&mut self.settings.stockfish_path);
-            restart = ui.button("Restart engine").clicked();
-        });
-        if changed {
-            self.reset_analysis();
-        }
-        if restart {
-            self.engine_status = Err("starting engine…".into());
-            let _ = self.engine_tx.send(EngineJob::Restart(PathBuf::from(
-                self.settings.stockfish_path.trim(),
-            )));
-        }
-        self.show_settings = open;
-    }
-
-    fn keyboard(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                self.tree.back();
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                self.tree.forward();
-            }
-            if i.key_pressed(egui::Key::Home) {
-                self.tree.to_start();
-            }
-            if i.key_pressed(egui::Key::End) {
-                self.tree.to_end();
-            }
-        });
-    }
-}
-
-enum Action {
-    Explain(NodeId),
-    FollowUp(NodeId, String),
-    PlayUci(String),
-    Goto(NodeId),
-    Promote(NodeId),
-}
-
-fn class_color(class: MoveClass) -> Color32 {
-    match class {
-        MoveClass::Best => Color32::from_rgb(90, 170, 90),
-        MoveClass::Good => Color32::from_rgb(120, 160, 200),
-        MoveClass::Inaccuracy => Color32::from_rgb(220, 180, 60),
-        MoveClass::Mistake => Color32::from_rgb(230, 130, 40),
-        MoveClass::Blunder => Color32::from_rgb(220, 60, 50),
-    }
-}
-
-impl eframe::App for TutorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_events(ctx);
-        self.keyboard(ctx);
-        self.ensure_analysis();
-
-        // Explain the move automatically once its engine report is in.
-        let id = self.tree.current();
-        if self.settings.auto_explain
-            && self.claude.is_some()
-            && let Some(s) = self.nodes.get(&id)
-            && s.report.is_some()
-            && s.chat.is_none()
-            && !s.claude_pending
-            && s.claude_error.is_none()
-        {
-            self.request_explanation(ctx, id);
-        }
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ctx, ui));
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
-        egui::SidePanel::right("analysis")
-            .resizable(true)
-            .default_width(460.0)
-            .min_width(340.0)
-            .show(ctx, |ui| self.right_panel(ctx, ui));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let id = self.tree.current();
-            let node = self.tree.node(id);
-            let state = self.nodes.get(&id);
-            let analysis = state.and_then(|s| s.position.as_ref());
-            let best = if self.settings.show_arrow {
-                analysis
-                    .and_then(|a| a.best())
-                    .and_then(|c| uci_to_move(&node.position, &c.uci).ok())
-            } else {
-                None
-            };
-            let eval = analysis.and_then(|a| a.eval);
-            let position = node.position.clone();
-            let last_move = node.mv;
-            let played = board_ui(
-                ui,
-                &mut self.view,
-                BoardInput {
-                    position: &position,
-                    last_move,
-                    best,
-                    eval,
-                    glyphs: self.glyphs,
-                },
-            );
-            ui.horizontal(|ui| {
-                if ui.button("⏮").on_hover_text("Start (Home)").clicked() {
-                    self.tree.to_start();
-                }
-                if ui.button("◀").on_hover_text("Back (←)").clicked() {
-                    self.tree.back();
-                }
-                if ui.button("▶").on_hover_text("Forward (→)").clicked() {
-                    self.tree.forward();
-                }
-                if ui.button("⏭").on_hover_text("End (End)").clicked() {
-                    self.tree.to_end();
-                }
-                ui.label(format!(
-                    "{} to move",
-                    if position.turn().is_white() {
-                        "White"
-                    } else {
-                        "Black"
+                let r = &result.reading;
+                let mut col = column![
+                    dialog_title("Check the position", Some(Message::ShotClose)),
+                    text(format!(
+                        "Orientation: {} · Side to move: {} · Castling: {} · Confidence: {}",
+                        r.orientation.replace('_', " "),
+                        r.side_to_move,
+                        r.castling,
+                        r.confidence
+                    )),
+                ]
+                .spacing(8);
+                if !r.assumptions.is_empty() {
+                    col = col.push(text("Assumptions:").font(bold()));
+                    for a in &r.assumptions {
+                        col = col.push(text(format!("• {a}")));
                     }
-                ));
-            });
-            if let Some(m) = played {
-                self.play(m);
+                }
+                if result.used_pgn {
+                    col = col.push(text(format!("Move list read: {}", r.pgn)));
+                }
+                col = col.push(text("FEN (edit if anything is wrong):"));
+                col = col.push(
+                    text_input("", fen)
+                        .on_input(Message::ShotFen)
+                        .font(Font::MONOSPACE),
+                );
+                if let Err(e) = &result.tree {
+                    col = col.push(text(e).color(ERROR));
+                }
+                col = col.push(
+                    row![
+                        button("Load").on_press(Message::ShotLoad),
+                        button("Switch side to move")
+                            .style(button::secondary)
+                            .on_press(Message::ShotSwitchSide),
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(Message::ShotClose),
+                    ]
+                    .spacing(6),
+                );
+                Some((dialog(col, 560.0), None))
             }
-        });
-
-        self.import_window(ctx);
-        self.screenshot_window(ctx);
-        self.settings_window(ctx);
+        }
     }
+
+    fn settings_dialog(&self) -> Element<'_, Message> {
+        let s = &self.settings;
+        let labelled = |label: &'static str, value: u32, control: Element<'static, Message>| {
+            row![container(control).width(220), text(format!("{label}: {value}")),]
+                .spacing(10)
+                .align_y(Alignment::Center)
+        };
+        dialog(
+            column![
+                dialog_title("Settings", Some(Message::ToggleSettings)),
+                labelled(
+                    "search depth",
+                    s.depth,
+                    slider(8..=30, s.depth, Message::Depth).into()
+                ),
+                labelled(
+                    "candidate moves",
+                    s.multipv,
+                    slider(1..=5, s.multipv, Message::MultiPv).into()
+                ),
+                checkbox(s.auto_explain)
+                    .label("Explain every move automatically")
+                    .on_toggle(Message::AutoExplain),
+                checkbox(s.show_arrow)
+                    .label("Show the engine's best move as an arrow")
+                    .on_toggle(Message::ShowArrow),
+                rule::horizontal(1),
+                text("Stockfish executable:"),
+                text_input("path to stockfish", &s.stockfish_path).on_input(Message::StockfishPath),
+                button("Restart engine").on_press(Message::RestartEngine),
+            ]
+            .spacing(10),
+            440.0,
+        )
+    }
+}
+
+fn question_from(request: &Request) -> String {
+    // The last user message starts with the question itself.
+    request
+        .messages
+        .last()
+        .and_then(|m| m.content.as_str())
+        .map(|s| s.split("\n\n(Answer from").next().unwrap_or(s).to_string())
+        .unwrap_or_default()
+}
+
+fn bold() -> Font {
+    Font {
+        weight: Weight::Bold,
+        ..Font::DEFAULT
+    }
+}
+
+fn italic() -> Font {
+    Font {
+        style: FontStyle::Italic,
+        ..Font::DEFAULT
+    }
+}
+
+fn class_color(class: MoveClass) -> Color {
+    match class {
+        MoveClass::Best => Color::from_rgb8(90, 170, 90),
+        MoveClass::Good => Color::from_rgb8(120, 160, 200),
+        MoveClass::Inaccuracy => Color::from_rgb8(220, 180, 60),
+        MoveClass::Mistake => Color::from_rgb8(230, 130, 40),
+        MoveClass::Blunder => Color::from_rgb8(220, 60, 50),
+    }
+}
+
+fn dialog_title(title: &str, on_close: Option<Message>) -> Element<'_, Message> {
+    let mut r = row![text(title).size(18).font(bold()), space::horizontal()].align_y(Alignment::Center);
+    if let Some(close) = on_close {
+        r = r.push(
+            button(text("✕"))
+                .style(button::text)
+                .padding([0, 6])
+                .on_press(close),
+        );
+    }
+    r.into()
+}
+
+fn dialog<'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a, Message> {
+    container(content)
+        .padding(16)
+        .max_width(width)
+        .style(container::bordered_box)
+        .into()
+}
+
+/// Shows `content` centred over a dimmed `base`; a click on the backdrop
+/// sends `on_blur` when given.
+fn modal<'a>(
+    base: Element<'a, Message>,
+    content: Element<'a, Message>,
+    on_blur: Option<Message>,
+) -> Element<'a, Message> {
+    let backdrop = center(opaque(content)).style(|_| container::Style {
+        background: Some(
+            Color {
+                a: 0.6,
+                ..Color::BLACK
+            }
+            .into(),
+        ),
+        ..container::Style::default()
+    });
+    let mut area = mouse_area(backdrop);
+    if let Some(msg) = on_blur {
+        area = area.on_press(msg);
+    }
+    stack![base, opaque(area)].into()
 }

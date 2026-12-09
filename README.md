@@ -20,13 +20,19 @@ It works like the Chess.com and Lichess analysis boards: start from the initial 
 
 ## API key
 
-The app reads the key from 1Password at startup and keeps it only in memory. The key never goes into config files, logs or the repository. Tell the app where the key lives with a secret reference (not the key itself):
+The app reads the key from 1Password at startup and keeps it only in memory. The key never goes into config files, logs or the repository.
+
+Tell the app where the key lives with a reference (not the key itself). Keep it out of the repository: put it in the `CHESS_TUTOR_OP_REF` environment variable, or copy `op-ref.example` to `op-ref.local` (gitignored) and put it there. The app also reads `~/.config/chess-tutor/op-ref` (`%APPDATA%\chess-tutor\op-ref` on Windows).
+
+The reference can be a full secret reference, read with `op read`:
 
 ```sh
 export CHESS_TUTOR_OP_REF="op://Private/Anthropic/credential"
 ```
 
-At startup it runs `op read "$CHESS_TUTOR_OP_REF"`. For development without 1Password, `ANTHROPIC_API_KEY` is accepted as a fallback when `CHESS_TUTOR_OP_REF` is not set. Without a key, the board and engine work normally and the Explain button stays disabled.
+or just the item's ID or name, read with `op item get <item> --fields credential --reveal` (then the `password` field), which needs no vault name. Sign in to the 1Password CLI first (`op signin`, or enable the desktop app integration).
+
+For development without 1Password, `ANTHROPIC_API_KEY` is used when no reference is configured or 1Password cannot be read. Without a key, the board and engine work normally and the Explain button stays disabled.
 
 ## Running
 
@@ -59,7 +65,7 @@ A Cargo workspace with two crates:
   - `claude`: a small blocking client for the Messages API.
   - `screenshot`: screenshot to FEN/PGN with Claude.
   - `secrets`: loading the key from 1Password.
-- `crates/tutor-ui`: the egui app. One background thread owns the Stockfish process; each Claude request runs on its own thread.
+- `crates/tutor-ui`: the [Iced](https://iced.rs) 0.14 app. The board is drawn on an Iced canvas. One background thread owns the Stockfish process and reports through a subscription; each Claude request runs on its own thread and returns as a task.
 
 An MCP server is left for a later version, as a thin wrapper over `chess-core` for use in Claude Code or Claude Desktop.
 
