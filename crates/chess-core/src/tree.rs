@@ -151,6 +151,26 @@ impl GameTree {
         self.play(m)
     }
 
+    /// Plays a sequence of UCI moves from the current node, reusing any
+    /// nodes already in the tree and branching a variation where the line
+    /// leaves it, then makes the last move current. Nothing changes if any
+    /// move is illegal.
+    pub fn play_line(&mut self, ucis: &[String]) -> Result<NodeId, IllegalMove> {
+        let mut pos = self.position().clone();
+        let mut moves = Vec::with_capacity(ucis.len());
+        for u in ucis {
+            let m = uci_to_move(&pos, u)?;
+            pos.play_unchecked(m);
+            moves.push(m);
+        }
+        let mut node = self.current;
+        for m in moves {
+            node = self.add_move(node, m)?;
+        }
+        self.current = node;
+        Ok(node)
+    }
+
     pub fn back(&mut self) -> bool {
         match self.nodes[self.current].parent {
             Some(p) => {
@@ -377,6 +397,28 @@ mod tests {
         t.promote_to_mainline(c5);
         assert!(t.is_mainline(c5));
         assert_eq!(t.numbered_history(c5), "1. e4 c5");
+    }
+
+    #[test]
+    fn play_line_reuses_and_branches() {
+        let mut t = GameTree::default();
+        let e4 = t.play_san("e4").unwrap();
+        let e5 = t.play_san("e5").unwrap();
+        t.set_current(GameTree::ROOT);
+        let line: Vec<String> = ["e2e4", "e7e5", "g1f3"].map(String::from).into();
+        let nf3 = t.play_line(&line).unwrap();
+        assert_eq!(t.current(), nf3);
+        assert_eq!(t.node(nf3).parent, Some(e5));
+        assert_eq!(t.node(GameTree::ROOT).children, vec![e4]);
+        // A line that leaves the tree becomes a variation.
+        t.set_current(e4);
+        let c5 = t.play_line(&["c7c5".to_string()]).unwrap();
+        assert_eq!(t.node(e4).children, vec![e5, c5]);
+        // An illegal move anywhere leaves the tree untouched.
+        t.set_current(e4);
+        let before = t.len();
+        assert!(t.play_line(&["d7d5".into(), "e4e6".into()]).is_err());
+        assert_eq!((t.len(), t.current()), (before, e4));
     }
 
     #[test]
