@@ -5,54 +5,43 @@ mod app;
 mod board;
 mod worker;
 
-use eframe::egui;
+use iced::{Font, Size, window};
 
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Chess Tutor")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([800.0, 560.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Chess Tutor",
-        options,
-        Box::new(|cc| Ok(Box::new(app::TutorApp::new(cc)))),
+fn main() -> iced::Result {
+    let chess_font = find_chess_font();
+    let glyph_font = chess_font.as_ref().map(|(name, _)| Font::with_name(name));
+    let mut application = iced::application(
+        move || app::TutorApp::new(glyph_font),
+        app::TutorApp::update,
+        app::TutorApp::view,
     )
+    .title("Chess Tutor")
+    .subscription(app::TutorApp::subscription)
+    .window(window::Settings {
+        size: Size::new(1280.0, 820.0),
+        min_size: Some(Size::new(800.0, 560.0)),
+        ..window::Settings::default()
+    });
+    if let Some((_, bytes)) = chess_font {
+        application = application.font(bytes);
+    }
+    application.run()
 }
 
-/// Loads a system font that has the chess symbols (U+2654–U+265F) as a
-/// fallback. Returns whether one was found; otherwise pieces are drawn as
-/// lettered discs.
-pub fn install_chess_font(ctx: &egui::Context) -> bool {
-    const CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
-        "/System/Library/Fonts/Apple Symbols.ttf",
-        "/Library/Fonts/Arial Unicode.ttf",
-        "C:\\Windows\\Fonts\\seguisym.ttf",
+/// Finds a system font that has the chess symbols (U+2654–U+265F), returning
+/// its family name and bytes. Without one, pieces are drawn as lettered discs.
+fn find_chess_font() -> Option<(&'static str, Vec<u8>)> {
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVu Sans"),
+        ("/usr/share/fonts/TTF/DejaVuSans.ttf", "DejaVu Sans"),
+        ("/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVu Sans"),
+        ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "DejaVu Sans"),
+        ("/usr/share/fonts/truetype/freefont/FreeSerif.ttf", "FreeSerif"),
+        ("/System/Library/Fonts/Apple Symbols.ttf", "Apple Symbols"),
+        ("/Library/Fonts/Arial Unicode.ttf", "Arial Unicode MS"),
+        ("C:\\Windows\\Fonts\\seguisym.ttf", "Segoe UI Symbol"),
     ];
-    for path in CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "chess-symbols".into(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("chess-symbols".into());
-            }
-            ctx.set_fonts(fonts);
-            return true;
-        }
-    }
-    false
+    CANDIDATES
+        .iter()
+        .find_map(|(path, name)| std::fs::read(path).ok().map(|bytes| (*name, bytes)))
 }

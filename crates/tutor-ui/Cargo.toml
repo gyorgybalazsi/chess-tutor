@@ -15,5 +15,5 @@ path = "src/main.rs"
 chess-core = { path = "../chess-core" }
 shakmaty.workspace = true
 anyhow.workspace = true
-eframe = "0.33"
+iced = { version = "0.14", features = ["canvas"] }
 rfd = "0.15"

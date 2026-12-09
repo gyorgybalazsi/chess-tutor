@@ -1,0 +1,7 @@
+# Copy this file to op-ref.local (gitignored) and replace the line below with
+# where your Anthropic API key lives in 1Password. Either a full secret
+# reference:
+#     op://<vault>/<item>/<field>
+# or just the item's ID or name (the "credential" field, then "password",
+# is read). Lines starting with # are ignored.
+op://Private/Anthropic/credential

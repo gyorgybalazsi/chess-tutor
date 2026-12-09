@@ -1,5 +1,7 @@
 //! Background work: one thread owns the Stockfish process, and each Claude
 //! request runs on its own short-lived thread, so the board never blocks.
+//! Results reach the Iced runtime through a subscription (engine) or a task
+//! (Claude), which wakes the event loop.
 
 use std::{
     collections::HashMap,
@@ -8,10 +10,15 @@ use std::{
     thread,
 };
 
+use iced::futures::{
+    SinkExt, Stream, StreamExt,
+    channel::{mpsc as async_mpsc, oneshot},
+};
+
 use chess_core::{
     analysis::{AnalysisConfig, MoveReport, PositionAnalysis, analyse_move, analyse_position},
     claude::{ClaudeClient, Reply, Request},
-    engine::Engine,
+    engine::{Engine, find_stockfish},
     screenshot::{ScreenshotResult, read_screenshot},
     shakmaty::{Chess, Move},
     tree::NodeId,
@@ -39,6 +46,7 @@ pub enum EngineJob {
     Restart(PathBuf),
 }
 
+#[derive(Clone, Debug)]
 pub enum EngineEvent {
     Ready(String),
     Failed(String),
@@ -64,16 +72,37 @@ pub enum EngineEvent {
     },
 }
 
-pub fn spawn_engine_worker(
+/// What the engine subscription reports to the app.
+#[derive(Clone, Debug)]
+pub enum EngineOutput {
+    /// The worker is up; send it jobs through this channel.
+    Connected(mpsc::Sender<EngineJob>),
+    Event(EngineEvent),
+}
+
+/// The engine worker as a stream, for `Subscription::run`. It looks for
+/// Stockfish itself, so the subscription needs no input.
+pub fn engine_stream() -> impl Stream<Item = EngineOutput> {
+    iced::stream::channel(64, async |mut output| {
+        let (ev_tx, mut ev_rx) = async_mpsc::unbounded();
+        let jobs = spawn_engine_worker(find_stockfish(), ev_tx);
+        let _ = output.send(EngineOutput::Connected(jobs)).await;
+        while let Some(ev) = ev_rx.next().await {
+            if output.send(EngineOutput::Event(ev)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_engine_worker(
     path: Option<PathBuf>,
-    ctx: eframe::egui::Context,
-) -> (mpsc::Sender<EngineJob>, mpsc::Receiver<EngineEvent>) {
+    ev_tx: async_mpsc::UnboundedSender<EngineEvent>,
+) -> mpsc::Sender<EngineJob> {
     let (job_tx, job_rx) = mpsc::channel::<EngineJob>();
-    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>();
     thread::spawn(move || {
         let send = |ev: EngineEvent| {
-            let _ = ev_tx.send(ev);
-            ctx.request_repaint();
+            let _ = ev_tx.unbounded_send(ev);
         };
         let start = |path: Option<PathBuf>| -> Option<Engine> {
             let Some(path) = path else {
@@ -201,9 +230,10 @@ pub fn spawn_engine_worker(
             }
         }
     });
-    (job_tx, ev_rx)
+    job_tx
 }
 
+#[derive(Clone, Debug)]
 pub enum ClaudeEvent {
     Explanation {
         generation: u64,
@@ -211,38 +241,42 @@ pub enum ClaudeEvent {
         request: Request,
         result: Result<Reply, String>,
     },
-    Screenshot(Result<ScreenshotResult, String>),
+    Screenshot(Result<Arc<ScreenshotResult>, String>),
 }
 
-pub fn spawn_claude_request(
+/// Runs blocking work on its own thread and resolves when it finishes, so a
+/// slow HTTP call never holds up the executor.
+fn on_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = T> {
+    let (tx, rx) = oneshot::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    async move { rx.await.expect("worker thread finished without a result") }
+}
+
+pub fn claude_request(
     client: Arc<ClaudeClient>,
     request: Request,
     generation: u64,
     node: NodeId,
-    tx: mpsc::Sender<ClaudeEvent>,
-    ctx: eframe::egui::Context,
-) {
-    thread::spawn(move || {
+) -> impl Future<Output = ClaudeEvent> {
+    on_thread(move || {
         let result = client.send(&request).map_err(|e| e.to_string());
-        let _ = tx.send(ClaudeEvent::Explanation {
+        ClaudeEvent::Explanation {
             generation,
             node,
             request,
             result,
-        });
-        ctx.request_repaint();
-    });
+        }
+    })
 }
 
-pub fn spawn_screenshot_request(
-    client: Arc<ClaudeClient>,
-    image: Vec<u8>,
-    tx: mpsc::Sender<ClaudeEvent>,
-    ctx: eframe::egui::Context,
-) {
-    thread::spawn(move || {
-        let result = read_screenshot(&client, &image).map_err(|e| e.to_string());
-        let _ = tx.send(ClaudeEvent::Screenshot(result));
-        ctx.request_repaint();
-    });
+pub fn screenshot_request(client: Arc<ClaudeClient>, image: Vec<u8>) -> impl Future<Output = ClaudeEvent> {
+    on_thread(move || {
+        ClaudeEvent::Screenshot(
+            read_screenshot(&client, &image)
+                .map(Arc::new)
+                .map_err(|e| e.to_string()),
+        )
+    })
 }
